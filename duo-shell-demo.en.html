@@ -1,0 +1,1350 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- viewport-fit=cover 必填：否则 WebView 不会把安全区交给 env()，也无法延伸到系统栏后方；
+12-17 起禁止整页缩放（避免胶囊/布局随页面缩放变化）：maximum-scale=1, user-scalable=no + 手势拦截；地图类画布如需缩放请像项目那样在画布内自定义 -->
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<script>
+(function () {
+  ['gesturestart','gesturechange','gestureend'].forEach(function (ev) { document.addEventListener(ev, function (e) { e.preventDefault(); }, { passive: false }); });
+  document.addEventListener('touchmove', function (e) { if (e.touches && e.touches.length > 1) e.preventDefault(); }, { passive: false });
+})();
+</script>
+<meta name="theme-color" content="#1d4ed8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Duo shell demo">
+<title>iPhone Duo shell demo · Translucent capsule + vertical/horizontal swipe selection + fixed rail</title>
+<!-- =========================================================================
+  1) 首屏检测（放在 CSS 和主脚本之前执行）
+     - 为什么放 <head>：冷启动时若等主脚本加载完再判断，会先显示一帧底部横栏再跳到右边；
+       放这里可以首帧就挂上 safe-rail。
+     - 规则（三者命中其一，且只有 iPhone 会命中屏幕兜底）：
+       a. env(safe-area-inset-right) >= 60px  —— 右侧竖排控制栏（Duo 模拟器约 84px）
+       b. env(safe-area-inset-top)   >= 70px  —— 只给顶部安全区的姿态（Duo 约 82px）
+       c. iPhone + DPR>=2.5 + 屏幕/视口尺寸兜底（外屏约 466×678、内屏约 669×867）
+          —— 防止个别 PWA/姿态下 env() 暂时读到 0；普通 iPhone 高度>=812、SE=667 但 DPR=2，不命中。
+     - 注意：不要依赖 navigator.standalone，它在不同 iOS 版本/调试环境下不稳定。
+========================================================================== -->
+<script>
+(function () {
+  function dimsOk(w, h) {
+    if (!w || !h) return false;
+    var mn = Math.min(w, h), mx = Math.max(w, h);
+    return (mx <= 720 && mn >= 300) || (mn >= 600 && mx <= 900);
+  }
+  function detect() {
+    var root = document.documentElement;
+    if (root.classList.contains('demo-duo')) { root.classList.add('safe-rail'); return true; }
+    var top = 0, right = 0;
+    try {
+      var p = document.createElement('div');
+      p.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);';
+      (document.body || root).appendChild(p);
+      var cs = getComputedStyle(p);
+      top = parseFloat(cs.paddingTop) || 0;
+      right = parseFloat(cs.paddingRight) || 0;
+      p.remove();
+    } catch (e) {}
+    var ua = String(navigator.userAgent || '');
+    var iphone = /iPhone|iPod/i.test(ua);
+    var dpr = Number(window.devicePixelRatio) || 1;
+    var sw = Number(screen.width) || 0, sh = Number(screen.height) || 0;
+    var iw = Number(window.innerWidth) || 0, ih = Number(window.innerHeight) || 0;
+    var rail = right >= 60 || top >= 70 || (iphone && dpr >= 2.5 && (dimsOk(sw, sh) || dimsOk(iw, ih)));
+    root.classList.toggle('safe-rail', !!rail);
+    return !!rail;
+  }
+  window.__duoRailDetect = detect;
+  detect();
+  var later = function () { detect(); };
+  document.addEventListener('DOMContentLoaded', later);
+  window.addEventListener('load', later);
+  window.addEventListener('resize', later);
+  window.addEventListener('orientationchange', function () { setTimeout(later, 80); setTimeout(later, 350); setTimeout(later, 900); });
+  window.addEventListener('pageshow', later);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) { later(); setTimeout(later, 200); } });
+  setTimeout(later, 80); setTimeout(later, 350); setTimeout(later, 1000);
+})();
+</script>
+<style>
+/* =========================================================================
+  2) 安全区变量：四边分别处理（Duo 左右不对称，不能写 left*2 之类）
+     --safe-* 默认直接取 env()；非刘海/非 Duo/桌面上 env=0，因此不影响其他设备。
+========================================================================= */
+:root {
+  --blue: #2563eb; --blue-deep: #1d4ed8; --ink: #16233a; --muted: #8593a6;
+  --line: #e8edf6; --bg: #f2f5fb; --card: #fff; --shadow: 0 18px 45px rgba(32,63,122,.10);
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; padding: 0; height: 100%; }
+/* 固定视口应用壳：body 不滚动，只有中间 .page 内部滚动；底栏/右侧胶囊是应用壳的一部分，不会随页面滚动跑掉 */
+body {
+  display: flex; flex-direction: column;
+  height: 100vh; height: 100dvh; min-height: 0; overflow: hidden;
+  padding: var(--safe-top) var(--safe-right) 0 var(--safe-left);   /* 顶/左/右安全区；底部留给底栏/胶囊内边距 */
+  background: var(--bg); color: var(--ink);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  touch-action: manipulation; overscroll-behavior-y: none;   /* 可平移 + 可双指缩放；双击不缩放 */
+}
+.app { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100%; overflow: hidden; }
+.app-header { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 14px 18px 12px; gap: 8px; }
+.brand { display: flex; align-items: center; gap: 9px; }
+.logo { width: 32px; height: 32px; border-radius: 10px; background: linear-gradient(145deg, #2563eb, #1e40af); color: #fff; display: grid; place-items: center; box-shadow: 0 6px 14px rgba(37,99,235,.26); }
+.logo svg { width: 18px; height: 18px; }
+.brand strong { display: block; font-size: 15px; }
+.brand span { display: block; font-size: 10px; color: var(--muted); letter-spacing: .06em; }
+.me { display: flex; align-items: center; gap: 6px; padding: 4px 10px 4px 4px; background: #fff; border: 1px solid var(--line); border-radius: 999px; font-size: 12px; font-weight: 600; box-shadow: 0 4px 10px rgba(40,60,100,.05); }
+.me i { width: 26px; height: 26px; border-radius: 50%; background: linear-gradient(145deg, #4f8df7, #2563eb); color: #fff; display: grid; place-items: center; font-style: normal; font-size: 11px; }
+.page { flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; padding: 2px 14px calc(18px + var(--safe-bottom)); container-type: inline-size; container-name: page; }
+.hero { min-height: 132px; padding: 20px; border-radius: 24px; color: #fff; background: linear-gradient(135deg, #1e40af 0%, #2563eb 55%, #3b82f6 100%); box-shadow: 0 16px 32px rgba(37,99,235,.24); margin-bottom: 14px; overflow: hidden; }
+.hero .kicker { font-size: 10px; letter-spacing: .16em; opacity: .75; font-weight: 700; }
+.hero h1 { margin: 8px 0 6px; font-size: 23px; line-height: 1.25; }
+.hero p { margin: 0; font-size: 12.5px; line-height: 1.65; opacity: .9; }
+.card { background: var(--card); border-radius: 20px; box-shadow: var(--shadow); padding: 14px 15px; margin-bottom: 12px; }
+.card h2 { margin: 0 0 6px; font-size: 15px; }
+.card p { margin: 0; font-size: 12px; color: #7f8da1; line-height: 1.7; }
+.tips { margin: 10px 0 0; padding: 0; list-style: none; display: grid; gap: 7px; }
+.tips li { position: relative; padding-left: 16px; font-size: 12px; color: #5d6d84; line-height: 1.65; }
+.tips li::before { content: ""; position: absolute; left: 2px; top: 7px; width: 6px; height: 6px; border-radius: 50%; background: #3b82f6; }
+.hidden { display: none !important; }
+/* ---------- 底部功能栏（普通手机：横排所有功能键；刷新默认在最左） ---------- */
+.bottom-nav {
+  position: relative; z-index: 30; flex: none; width: 100%; margin: 0 auto;
+  display: flex; align-items: center; justify-content: space-around;
+  padding: 8px 10px calc(9px + var(--safe-bottom));
+  background: #fff; border-top: 1px solid rgba(224,232,244,.9);
+  box-shadow: 0 -12px 30px rgba(30, 56, 110, .07);
+}
+.nav-item { position: relative; flex: 1; max-width: 150px; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 5px 8px; color: #98a5b7; font-size: 10.5px; font-weight: 600; border: 0; background: transparent; border-radius: 13px; font-family: inherit; cursor: pointer; transition: color .16s, transform .18s cubic-bezier(.22,1.3,.36,1); }
+.nav-item svg { width: 22px; height: 22px; transition: transform .2s cubic-bezier(.22,1.35,.36,1); }
+.nav-item.active { color: #1f56d8; }
+.nav-item.active::before { content: ""; position: absolute; inset: 0; background: #eef4ff; border-radius: 13px; z-index: -1; }
+.nav-refresh:active { transform: scale(.95); background: #f2f6fc; }
+.nav-label-short { display: none; }
+
+/* =========================================================================
+  3) iPhone Duo 竖栏模式（html.safe-rail）
+     - 右侧至少留 72px 悬浮区（Duo 真机右侧安全区常为 84px；只有顶部 82px 或 env=0 时用 72px 兜底）
+     - 功能胶囊固定在右侧安全区底部（列方向）；行数由 .nav-item 数量自动决定，刷新为独立动作键
+     - 注意：底栏的 backdrop-filter 会使其成为 position:fixed 子元素的包含块，
+       导致刷新键相对底栏而不是视口定位（实测掉到屏幕外）；竖栏模式下必须关掉底栏 backdrop-filter。
+========================================================================= */
+html.safe-rail { --safe-right: max(env(safe-area-inset-right, 0px), 72px); }
+html.safe-rail .app-header { padding: 11px 12px 10px; gap: 6px; }
+html.safe-rail .brand { gap: 7px; }
+html.safe-rail .logo { width: 28px; height: 28px; border-radius: 9px; }
+html.safe-rail .brand strong { font-size: 14px; }
+html.safe-rail .brand span { font-size: 9px; }
+html.safe-rail .me { padding: 3px 7px 3px 3px; gap: 5px; font-size: 11px; }
+html.safe-rail .me i { width: 23px; height: 23px; font-size: 10px; }
+/* iPhone Duo：功能键做成右下角竖向悬浮液态玻璃胶囊，放在右侧系统控制栏空出的安全区里；
+   滑动选择带弹簧跟手、速度果冻形变、边界橡皮筋、磁吸回弹、手指光晕、按压涟漪，松手停在哪个键就进入哪个键 */
+
+/* 右侧胶囊/刷新固定；页面缩放已禁用 → 胶囊上方右侧空白条恢复可滑页面（内容仍避开右栏） */
+html.safe-rail body { padding-right: 0; }
+html.safe-rail .app-header { padding-right: calc(12px + var(--safe-right)); }
+html.safe-rail .page { padding-right: calc(14px + var(--safe-right)); }
+
+/* 普通手机底部横栏：滑块在按键之下、底栏之上；横滑时禁用系统手势；active 底色交给滑块 */
+.bottom-nav.has-thumb .nav-item.active::before { display: none; }
+.bottom-nav .nav-item { position: relative; z-index: 2; }
+.bottom-nav .nav-refresh { position: relative; z-index: 3; }
+.bottom-nav .nav-item:not(.nav-refresh) { touch-action: none; -webkit-user-select: none; user-select: none; }
+.bottom-nav .nav-item.hot { color: #1f56d8; }
+.bottom-nav .nav-item.hot svg { transform: scale(1.16) translateY(-1px); filter: drop-shadow(0 3px 5px rgba(37,99,235,.28)); }
+.bottom-nav .nav-item.hot::after {
+  content: ""; position: absolute; inset: 4px; border-radius: 13px; pointer-events: none;
+  background: radial-gradient(circle at 50% 40%, rgba(255,255,255,.62), rgba(255,255,255,0) 70%);
+}
+.bottom-nav .nav-item.tap { animation: navPop .42s cubic-bezier(.22,1.35,.36,1); }
+html.safe-rail .nav-label-full { display: none; }
+html.safe-rail .nav-label-short { display: inline; }
+/* 选中指示块（Duo 竖向与普通手机横向共用）：位置 --thumb-x/--thumb-y；尺寸 --thumb-w/--thumb-h；
+   果冻形变 --thumb-sx/--thumb-sy；触感光晕 --thumb-glow */
+.rail-thumb {
+  display: block; position: absolute; left: 0; top: 0;
+  width: var(--thumb-w, 48px); height: var(--thumb-h, 46px); border-radius: 16px;
+  background: linear-gradient(180deg, rgba(255,255,255,.99) 0%, rgba(239,246,255,.97) 46%, rgba(222,235,255,.95) 100%);
+  border: 1px solid rgba(255,255,255,.96);
+  box-shadow: 0 0 calc(4px + var(--thumb-glow, 0) * 16px) rgba(59,130,246,.32),
+              0 5px 14px rgba(37,99,235,.18),
+              inset 0 1px 1px rgba(255,255,255,.98),
+              inset 0 -1px 1px rgba(37,99,235,.08);
+  pointer-events: none; z-index: 1;
+  transform: translate3d(var(--thumb-x, 0px), var(--thumb-y, 0px), 0) scale(calc(var(--thumb-sx, 1) * var(--thumb-exp, 1)), calc(var(--thumb-sy, 1) * var(--thumb-exp, 1)));
+  transform-origin: 50% 50%; will-change: transform;
+}
+html:not(.safe-rail) .rail-thumb { border-radius: 15px; }
+/* 液态玻璃的镜面高光：让滑块有“水滴/果冻”的立体感 */
+.rail-thumb::after {
+  content: ""; position: absolute; left: 5px; right: 5px; top: 2px; height: 42%;
+  border-radius: 12px 12px 10px 10px;
+  background: linear-gradient(180deg, rgba(255,255,255,.9), rgba(255,255,255,0));
+  opacity: .9; pointer-events: none;
+}
+/* 手指光晕：拖动时跟随手指位置（--glow-x/--glow-y）；Duo 与普通横栏都显示 */
+.rail-glow {
+  display: block; position: absolute; left: var(--glow-x, 29px); top: var(--glow-y, 60px);
+  width: 138px; height: 138px; margin: -69px 0 0 -69px; border-radius: 50%;
+  background: radial-gradient(circle, rgba(96,165,250,.42) 0%, rgba(96,165,250,.20) 34%, rgba(96,165,250,0) 68%);
+  filter: blur(2px); pointer-events: none; z-index: 0; opacity: 0; transition: opacity .18s ease;
+}
+.bottom-nav.dragging .rail-glow { opacity: 1; }
+/* 按压涟漪：手指按下时从触点扩散的光环 */
+.rail-ripple {
+  position: absolute; width: 44px; height: 44px; margin: -22px 0 0 -22px; border-radius: 50%;
+  border: 1.5px solid rgba(59,130,246,.55);
+  background: radial-gradient(circle, rgba(96,165,250,.38) 0%, rgba(96,165,250,.12) 46%, rgba(96,165,250,0) 72%);
+  pointer-events: none; z-index: 0;
+  animation: railRipple .62s cubic-bezier(.22,.8,.3,1) forwards;
+}
+@keyframes railRipple { from { transform: scale(.35); opacity: .95; } to { transform: scale(2.8); opacity: 0; } }
+/* 胶囊本体：半透明 + ::before 做毛玻璃（backdrop-filter 不能加在底栏本体：会让 fixed 的刷新键改成相对底栏定位） */
+html.safe-rail .bottom-nav {
+  position: fixed; z-index: 45; left: auto; right: calc((var(--safe-right) - 58px) / 2);
+  bottom: calc(14px + var(--safe-bottom)); top: auto;
+  width: 58px; margin: 0;
+  flex-direction: column; align-items: center; justify-content: center;
+  gap: 3px; padding: 8px 5px;
+  border-radius: 29px;
+  border: 1px solid rgba(255,255,255,.92);
+  background: rgba(255,255,255,.62);
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+  box-shadow: 0 14px 38px rgba(20,40,80,.26), 0 2px 8px rgba(20,40,80,.08), inset 0 1px 0 rgba(255,255,255,.95);
+  touch-action: none; user-select: none; -webkit-user-select: none;
+}
+html.safe-rail .bottom-nav::before {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; z-index: 0; pointer-events: none;
+  background: linear-gradient(180deg, rgba(255,255,255,.50) 0%, rgba(255,255,255,.18) 100%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%) contrast(105%);
+  backdrop-filter: blur(20px) saturate(180%) contrast(105%);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.96), inset 0 -1px 0 rgba(255,255,255,.35),
+              inset 1px 0 0 rgba(255,255,255,.45), inset -1px 0 0 rgba(255,255,255,.45);
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  html.safe-rail .bottom-nav { background: #fff; }
+}
+html.safe-rail .bottom-nav .nav-item {
+  flex: none; width: 48px; height: 46px; max-width: none;
+  padding: 5px 0 4px; gap: 2px; border-radius: 16px;
+  font-size: 9px; line-height: 1.1;
+  position: relative; z-index: 2;
+  transition: color .16s ease, transform .18s cubic-bezier(.22,1.3,.36,1);
+}
+html.safe-rail .bottom-nav .nav-item svg { width: 20px; height: 20px; transition: transform .22s cubic-bezier(.22,1.35,.36,1), filter .22s ease; }
+html.safe-rail .bottom-nav .nav-item.active::before { display: none; }
+html.safe-rail .bottom-nav .nav-item.active { color: #1f56d8; }
+html.safe-rail .bottom-nav .nav-item.hot { color: #1f56d8; }
+html.safe-rail .bottom-nav .nav-item.hot svg { transform: scale(1.16) translateY(-1px); filter: drop-shadow(0 3px 5px rgba(37,99,235,.28)); }
+html.safe-rail .bottom-nav .nav-item.hot::after {
+  content: ""; position: absolute; inset: 4px; border-radius: 14px; pointer-events: none;
+  background: radial-gradient(circle at 50% 40%, rgba(255,255,255,.62), rgba(255,255,255,0) 70%);
+}
+html.safe-rail .bottom-nav.dragging .nav-item { transition: color .1s ease; }
+html.safe-rail .bottom-nav .nav-item.tap { animation: navPop .42s cubic-bezier(.22,1.35,.36,1); }
+@keyframes navPop { 0% { transform: scale(.9); } 45% { transform: scale(1.1); } 72% { transform: scale(.98); } 100% { transform: scale(1); } }
+html.safe-rail .bottom-nav .nav-badge { top: 0; right: 2px; min-width: 14px; height: 14px; font-size: 8px; padding: 0 3px; }
+/* 刷新键（早期版本）：独立悬浮的液态玻璃圆钮；最终 D2 样式已把它并入胶囊最末一行（见下方覆盖） */
+html.safe-rail .bottom-nav .nav-refresh {
+  position: fixed; z-index: 46; left: auto;
+  right: calc((var(--safe-right) - 50px) / 2);
+  top: max(calc(var(--safe-top) + 20px), 33.33vh);
+  top: max(calc(var(--safe-top) + 20px), 33.33dvh);
+  transform: translateY(-50%);
+  width: 50px; height: 50px; border-radius: 25px;
+  padding: 0; gap: 1px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  background: rgba(255,255,255,.74);
+  border: 1px solid rgba(255,255,255,.95);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(20px) saturate(180%);
+  box-shadow: 0 10px 28px rgba(20,40,80,.24), inset 0 1px 0 rgba(255,255,255,.95);
+  color: #5c6d86;
+  touch-action: manipulation;
+}
+html.safe-rail .bottom-nav .nav-refresh svg { width: 21px; height: 21px; }
+html.safe-rail .bottom-nav .nav-refresh:active { transform: translateY(-50%) scale(.9); background: #eef4ff; }
+html.safe-rail .nav-refresh:active { background: #eef4ff; }
+/* 减少动态效果偏好：保留位置/选中，关闭果冻、光晕、涟漪与弹跳 */
+@media (prefers-reduced-motion: reduce) {
+  .rail-thumb, .rail-glow, .rail-ripple { transition: none !important; animation: none !important; }
+  .bottom-nav .nav-item.tap { animation: none !important; }
+  .bottom-nav .nav-item svg { transition: none !important; }
+  html.safe-rail .bottom-nav .nav-item.tap { animation: none !important; }
+  html.safe-rail .bottom-nav .nav-item svg { transition: none !important; }
+}
+html.safe-rail .app-screen { padding-bottom: 0; }
+/* 内容被安全区压窄时（Duo 竖栏下通常 300–390px 宽）：用容器查询收紧首屏文案 */
+@container page (max-width: 340px) {
+  .hero { min-height: 120px; padding: 16px 14px; }
+  .hero h1 { font-size: 19px; }
+  .hero p { font-size: 11.5px; }
+  .card { padding: 12px 12px; }
+}
+/* 桌面预览用：模拟状态胶囊（只有手动点“模拟 Duo”才会出现；真机上由系统绘制，不要显示它） */
+.demo-pill { display: none; position: fixed; z-index: 100; top: 10px; right: 19px; width: 46px; height: 112px; border-radius: 23px; background: rgba(255,255,255,.6); border: 1px solid rgba(255,255,255,.75); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); color: #111; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font: 700 11px/1.15 -apple-system, sans-serif; box-shadow: 0 4px 14px rgba(0,0,0,.12); pointer-events: none; }
+html.demo-duo .demo-pill { display: flex; }
+.demo-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; }
+.btn { border: 0; border-radius: 12px; padding: 9px 14px; background: #2563eb; color: #fff; font-weight: 700; font-size: 12px; font-family: inherit; cursor: pointer; }
+.btn.ghost { background: #eef4ff; color: #1f56d8; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 8px 0 0; font-size: 11px; color: #5d6d84; }
+.kv b { color: #1d2c44; font-weight: 600; overflow-wrap: anywhere; }
+
+
+
+/* ===== D1 透明玻璃镜头球（纯透明无底色，无白色填充；颜色随界面） ===== */
+/* =========================================================================
+   Duo 液态玻璃胶囊：
+   深色通透玻璃胶囊 + 选中项“液态玻璃镜头球”（折射/镜面高光/边缘色散/外发光），
+   球体随手指滑动并速度果冻形变；刷新键也换成深色玻璃圆钮。
+   ========================================================================= */
+html.safe-rail .bottom-nav {
+  width: 60px; right: calc((var(--safe-right) - 60px) / 2);
+  padding: 8px 6px; gap: 3px; border-radius: 31px;
+  background: rgba(22, 26, 34, .44);
+  border: 1px solid rgba(255, 255, 255, .20);
+  box-shadow: 0 18px 46px rgba(8, 16, 32, .40), 0 3px 10px rgba(8, 16, 32, .24),
+              inset 0 1px 0 rgba(255, 255, 255, .42), inset 0 -1px 0 rgba(255, 255, 255, .12);
+}
+html.safe-rail .bottom-nav::before {
+  background: linear-gradient(180deg, rgba(255,255,255,.26) 0%, rgba(255,255,255,.08) 34%, rgba(255,255,255,.02) 60%, rgba(0,0,0,.16) 100%);
+  -webkit-backdrop-filter: blur(26px) saturate(190%) contrast(108%);
+  backdrop-filter: blur(26px) saturate(190%) contrast(108%);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.60), inset 0 -1px 0 rgba(255,255,255,.16),
+              inset 1px 0 0 rgba(255,255,255,.24), inset -1px 0 0 rgba(255,255,255,.24);
+}
+html.safe-rail .bottom-nav .nav-item { color: rgba(255, 255, 255, .56); font-weight: 600; }
+html.safe-rail .bottom-nav .nav-item svg { color: rgba(255, 255, 255, .66); }
+html.safe-rail .bottom-nav .nav-item.active,
+html.safe-rail .bottom-nav .nav-item.hot { color: #fff; }
+html.safe-rail .bottom-nav .nav-item.active svg,
+html.safe-rail .bottom-nav .nav-item.hot svg { color: #fff; }
+html.safe-rail .bottom-nav.dragging .nav-item.active:not(.hot) { color: rgba(255, 255, 255, .55); }
+html.safe-rail .bottom-nav.dragging .nav-item.active:not(.hot) svg { color: rgba(255, 255, 255, .62); }
+html.safe-rail .bottom-nav .nav-item.hot svg { transform: scale(1.12) translateY(-1px); filter: drop-shadow(0 2px 7px rgba(255,255,255,.40)); }
+html.safe-rail .bottom-nav .nav-item.hot::after {
+  inset: 3px; border-radius: 50%;
+  background: radial-gradient(circle at 50% 38%, rgba(255,255,255,.24), rgba(255,255,255,0) 70%);
+}
+html.safe-rail .bottom-nav .nav-badge { background: #ff453a; color: #fff; box-shadow: 0 0 0 2px rgba(22, 26, 34, .55); }
+
+/* 选中镜头球：液态玻璃（透明折射 + 镜面高光 + 边缘色散 + 外发光），比胶囊略宽、包住图标和文字 */
+html.safe-rail .rail-thumb {
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 32% 22%, rgba(255,255,255,.42) 0%, rgba(255,255,255,.14) 24%, rgba(170,200,235,.10) 48%, rgba(40,52,70,.22) 74%, rgba(10,14,22,.38) 100%);
+  border: 1px solid rgba(255, 255, 255, .46);
+  box-shadow: inset 0 1.5px 1px rgba(255,255,255,.72), inset 0 -10px 16px rgba(0,0,0,.30),
+              inset 5px 0 12px rgba(255,255,255,.10),
+              0 10px 24px rgba(6, 12, 24, .42),
+              0 0 calc(6px + var(--thumb-glow, 0) * 26px) rgba(120, 180, 255, .42);
+  -webkit-backdrop-filter: blur(9px) saturate(180%) brightness(1.14) contrast(104%);
+  backdrop-filter: blur(9px) saturate(180%) brightness(1.14) contrast(104%);
+}
+html.safe-rail .rail-thumb::after {
+  left: 11%; right: 11%; top: 5%; height: 40%; border-radius: 50%;
+  background: linear-gradient(180deg, rgba(255,255,255,.75) 0%, rgba(255,255,255,.18) 55%, rgba(255,255,255,0) 100%);
+  opacity: .85;
+}
+html.safe-rail .rail-thumb::before {
+  content: ""; position: absolute; inset: -1px; border-radius: 50%; pointer-events: none;
+  background: conic-gradient(from 200deg, rgba(255,255,255,0) 0deg, rgba(160,210,255,.42) 55deg, rgba(255,255,255,.10) 120deg, rgba(255,175,130,.32) 200deg, rgba(170,220,255,.36) 280deg, rgba(255,255,255,0) 360deg);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 1.6px), #000 calc(100% - 1.2px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 1.6px), #000 calc(100% - 1.2px));
+  opacity: .9;
+}
+html.safe-rail .rail-glow {
+  background: radial-gradient(circle, rgba(170, 210, 255, .46) 0%, rgba(120, 170, 255, .20) 38%, rgba(120, 170, 255, 0) 70%);
+}
+/* 刷新键：深色玻璃圆钮 */
+html.safe-rail .bottom-nav .nav-refresh {
+  background: rgba(22, 26, 34, .44);
+  border: 1px solid rgba(255, 255, 255, .22);
+  color: rgba(255, 255, 255, .82);
+  -webkit-backdrop-filter: blur(24px) saturate(180%) contrast(106%);
+  backdrop-filter: blur(24px) saturate(180%) contrast(106%);
+  box-shadow: 0 12px 30px rgba(8, 16, 32, .36), inset 0 1px 0 rgba(255,255,255,.48), inset 0 -1px 0 rgba(255,255,255,.12);
+}
+html.safe-rail .bottom-nav .nav-refresh:active { background: rgba(255, 255, 255, .16); }
+
+/* 复查调色：页面是浅色背景，胶囊必须更深才压得住白字；镜头球做成深色通透玻璃 + 亮边高光 */
+html.safe-rail .bottom-nav {
+  background: rgba(15, 19, 26, .80);
+  border-color: rgba(255, 255, 255, .16);
+  box-shadow: 0 20px 48px rgba(4, 10, 20, .48), 0 3px 10px rgba(4, 10, 20, .28),
+              inset 0 1px 0 rgba(255, 255, 255, .30), inset 0 -1px 0 rgba(255, 255, 255, .08);
+}
+html.safe-rail .bottom-nav::before {
+  background: linear-gradient(180deg, rgba(255,255,255,.20) 0%, rgba(255,255,255,.05) 20%, rgba(8,12,18,.10) 48%, rgba(4,8,14,.30) 100%);
+  -webkit-backdrop-filter: blur(26px) saturate(180%) contrast(104%);
+  backdrop-filter: blur(26px) saturate(180%) contrast(104%);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.46), inset 0 -1px 0 rgba(255,255,255,.10),
+              inset 1px 0 0 rgba(255,255,255,.16), inset -1px 0 0 rgba(255,255,255,.16);
+}
+html.safe-rail .bottom-nav .nav-item { color: rgba(255, 255, 255, .68); }
+html.safe-rail .bottom-nav .nav-item svg { color: rgba(255, 255, 255, .74); }
+html.safe-rail .rail-thumb {
+  background: radial-gradient(circle at 32% 22%, rgba(255,255,255,.50) 0%, rgba(255,255,255,.18) 20%, rgba(165,195,230,.12) 44%, rgba(26,36,50,.38) 72%, rgba(6,10,16,.62) 100%);
+  border: 1px solid rgba(255, 255, 255, .50);
+  box-shadow: inset 0 1.5px 1px rgba(255,255,255,.70), inset 0 -10px 16px rgba(0,0,0,.44),
+              inset 5px 0 12px rgba(255,255,255,.08),
+              0 10px 24px rgba(4, 8, 16, .52),
+              0 0 calc(6px + var(--thumb-glow, 0) * 26px) rgba(120, 180, 255, .40);
+  -webkit-backdrop-filter: blur(10px) saturate(170%) brightness(1.02) contrast(104%);
+  backdrop-filter: blur(10px) saturate(170%) brightness(1.02) contrast(104%);
+}
+html.safe-rail .bottom-nav .nav-refresh {
+  background: rgba(15, 19, 26, .80);
+  border-color: rgba(255, 255, 255, .18);
+  color: rgba(255, 255, 255, .88);
+  box-shadow: 0 14px 32px rgba(4, 10, 20, .44), inset 0 1px 0 rgba(255,255,255,.36), inset 0 -1px 0 rgba(255,255,255,.08);
+}
+
+/* 纯透明玻璃（胶囊不加背景色，只保留透明折射/高光/边缘；颜色随界面背景）
+   深色背景时把 --capsule-ink* 改成白色即可，玻璃本身始终透明。 */
+html.safe-rail {
+  --capsule-ink: #18263c;
+  --capsule-ink-strong: #0b1729;
+  --capsule-ink-soft: rgba(24, 38, 60, .66);
+}
+html.safe-rail .bottom-nav {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, .62);
+  box-shadow: 0 16px 38px rgba(14, 32, 66, .18), 0 2px 8px rgba(14, 32, 66, .06),
+              inset 0 1px 0 rgba(255, 255, 255, .95), inset 0 -1px 0 rgba(255, 255, 255, .42);
+}
+html.safe-rail .bottom-nav::before {
+  background: linear-gradient(180deg, rgba(255,255,255,.34) 0%, rgba(255,255,255,.08) 22%, rgba(255,255,255,.02) 55%, rgba(255,255,255,.16) 100%);
+  -webkit-backdrop-filter: blur(26px) saturate(190%) contrast(104%);
+  backdrop-filter: blur(26px) saturate(190%) contrast(104%);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.90), inset 0 -1px 0 rgba(255,255,255,.35),
+              inset 1px 0 0 rgba(255,255,255,.45), inset -1px 0 0 rgba(255,255,255,.45);
+}
+html.safe-rail .bottom-nav .nav-item { color: var(--capsule-ink-soft); font-weight: 650; }
+html.safe-rail .bottom-nav .nav-item svg { color: var(--capsule-ink-soft); }
+html.safe-rail .bottom-nav .nav-item.active,
+html.safe-rail .bottom-nav .nav-item.hot { color: var(--capsule-ink-strong); }
+html.safe-rail .bottom-nav .nav-item.active svg,
+html.safe-rail .bottom-nav .nav-item.hot svg { color: var(--capsule-ink-strong); }
+html.safe-rail .bottom-nav.dragging .nav-item.active:not(.hot) { color: var(--capsule-ink-soft); }
+html.safe-rail .bottom-nav.dragging .nav-item.active:not(.hot) svg { color: var(--capsule-ink-soft); }
+html.safe-rail .bottom-nav .nav-item.hot svg { transform: scale(1.12) translateY(-1px); filter: drop-shadow(0 2px 4px rgba(16, 32, 64, .22)); }
+html.safe-rail .bottom-nav .nav-item.hot::after {
+  background: radial-gradient(circle at 50% 38%, rgba(255,255,255,.45), rgba(255,255,255,0) 70%);
+}
+html.safe-rail .bottom-nav .nav-badge { background: #ff453a; color: #fff; box-shadow: 0 0 0 2px rgba(255,255,255,.85); }
+/* 选中镜头球：纯透明液态玻璃（仅高光/折射/边缘色散，不加底色） */
+html.safe-rail .rail-thumb {
+  background: radial-gradient(circle at 32% 22%, rgba(255,255,255,.62) 0%, rgba(255,255,255,.20) 22%, rgba(255,255,255,.05) 46%, rgba(255,255,255,0) 66%);
+  border: 1px solid rgba(255, 255, 255, .72);
+  box-shadow: inset 0 1.5px 1px rgba(255,255,255,.95), inset 0 -9px 14px rgba(20,40,70,.12),
+              inset 5px 0 12px rgba(255,255,255,.30),
+              0 10px 22px rgba(14, 32, 66, .20),
+              0 0 calc(6px + var(--thumb-glow, 0) * 24px) rgba(120, 180, 255, .45);
+  -webkit-backdrop-filter: blur(11px) saturate(185%) brightness(1.08) contrast(104%);
+  backdrop-filter: blur(11px) saturate(185%) brightness(1.08) contrast(104%);
+}
+html.safe-rail .rail-thumb::after {
+  background: linear-gradient(180deg, rgba(255,255,255,.85) 0%, rgba(255,255,255,.22) 55%, rgba(255,255,255,0) 100%);
+  opacity: .9;
+}
+html.safe-rail .rail-thumb::before {
+  background: conic-gradient(from 200deg, rgba(255,255,255,0) 0deg, rgba(150,205,255,.55) 55deg, rgba(255,255,255,.25) 120deg, rgba(255,180,140,.42) 200deg, rgba(170,220,255,.50) 280deg, rgba(255,255,255,0) 360deg);
+  opacity: 1;
+}
+html.safe-rail .rail-glow {
+  background: radial-gradient(circle, rgba(130, 185, 255, .38) 0%, rgba(130, 185, 255, .16) 38%, rgba(130, 185, 255, 0) 70%);
+}
+html.safe-rail .bottom-nav .nav-refresh {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, .62);
+  color: var(--capsule-ink);
+  -webkit-backdrop-filter: blur(24px) saturate(185%) brightness(1.06) contrast(104%);
+  backdrop-filter: blur(24px) saturate(185%) brightness(1.06) contrast(104%);
+  box-shadow: 0 12px 28px rgba(14, 32, 66, .18), inset 0 1px 0 rgba(255,255,255,.95), inset 0 -1px 0 rgba(255,255,255,.35);
+}
+html.safe-rail .bottom-nav .nav-refresh:active { background: rgba(255, 255, 255, .22); }
+
+/* 最终口径：胶囊/镜头球/刷新键一律**纯透明色块**——不加任何背景填充，连白色半透明底色也不要。
+   只保留：backdrop-filter 背景模糊/饱和/亮度折射 + 1px 玻璃细边 + 投影 + 蓝色光晕。背景是什么色就透什么色。 */
+html.safe-rail .bottom-nav {
+  background: transparent !important;
+  border: 1px solid rgba(255, 255, 255, .58);
+  box-shadow: 0 16px 38px rgba(14, 32, 66, .18), 0 2px 8px rgba(14, 32, 66, .06);
+}
+html.safe-rail .bottom-nav::before {
+  background: transparent !important;
+  -webkit-backdrop-filter: blur(26px) saturate(190%) contrast(106%);
+  backdrop-filter: blur(26px) saturate(190%) contrast(106%);
+  box-shadow: none;
+}
+html.safe-rail .rail-thumb {
+  background: transparent !important;
+  border: 1px solid rgba(255, 255, 255, .60);
+  box-shadow: 0 10px 22px rgba(14, 32, 66, .20),
+              0 0 calc(6px + var(--thumb-glow, 0) * 24px) rgba(120, 180, 255, .36);
+  -webkit-backdrop-filter: blur(11px) saturate(190%) brightness(1.10) contrast(106%);
+  backdrop-filter: blur(11px) saturate(190%) brightness(1.10) contrast(106%);
+}
+html.safe-rail .rail-thumb::before,
+html.safe-rail .rail-thumb::after { display: none !important; }
+html.safe-rail .bottom-nav .nav-item.hot::after { display: none; }
+html.safe-rail .bottom-nav .nav-refresh {
+  background: transparent !important;
+  border: 1px solid rgba(255, 255, 255, .58);
+  color: var(--capsule-ink);
+  -webkit-backdrop-filter: blur(24px) saturate(185%) brightness(1.08) contrast(105%);
+  backdrop-filter: blur(24px) saturate(185%) brightness(1.08) contrast(105%);
+  box-shadow: 0 12px 28px rgba(14, 32, 66, .18);
+}
+html.safe-rail .bottom-nav .nav-refresh:active { background: transparent !important; opacity: .72; }
+
+
+/* ===== 静止=胶囊内小圆角高亮（48×48）；按下/拖动=大玻璃镜头球（≈74×74，伸出胶囊）；松手缩回 ===== */
+@property --thumb-exp { syntax: '<number>'; inherits: false; initial-value: 1; }
+html.safe-rail .rail-thumb {
+  border-radius: 17px;
+  --thumb-exp: 1;
+  transition: --thumb-exp .18s cubic-bezier(.22, 1.2, .36, 1), border-radius .2s ease;
+}
+html.safe-rail .bottom-nav.dragging .rail-thumb {
+  --thumb-exp: 1.46;
+  border-radius: 50%;
+  transition: --thumb-exp .16s cubic-bezier(.2, 1.3, .36, 1), border-radius .16s ease;
+}
+html.safe-rail .bottom-nav .nav-item.active:not(.hot) svg { transform: scale(1.06); }
+@media (prefers-reduced-motion: reduce) { html.safe-rail .rail-thumb { transition: none !important; } }
+
+/* ===== 透明微调（更通透：边框更淡、阴影更轻、少提亮/少模糊；仍无任何背景填充） ===== */
+html.safe-rail .bottom-nav { border-color: rgba(255,255,255,.32); box-shadow: 0 10px 24px rgba(14,32,66,.11), 0 1px 4px rgba(14,32,66,.04); }
+html.safe-rail .bottom-nav::before { -webkit-backdrop-filter: blur(18px) saturate(180%) contrast(104%); backdrop-filter: blur(18px) saturate(180%) contrast(104%); }
+html.safe-rail .rail-thumb { border-color: rgba(255,255,255,.36); box-shadow: 0 6px 14px rgba(14,32,66,.11), 0 0 calc(4px + var(--thumb-glow,0) * 20px) rgba(120,180,255,.28); -webkit-backdrop-filter: blur(8px) saturate(180%) brightness(1.02) contrast(104%); backdrop-filter: blur(8px) saturate(180%) brightness(1.02) contrast(104%); }
+html.safe-rail .bottom-nav .nav-refresh { border-color: rgba(255,255,255,.32); box-shadow: 0 8px 18px rgba(14,32,66,.11); -webkit-backdrop-filter: blur(18px) saturate(175%) brightness(1.02) contrast(104%); backdrop-filter: blur(18px) saturate(175%) brightness(1.02) contrast(104%); }
+
+/* ===== D2 细短静止 + 触摸展开 ===== */
+/* =========================================================================
+   D2 · 细短静止 + 触摸展开（第一版）：
+   静止（未触摸）：透明玻璃胶囊收细收短（视觉 46×144，布局盒仍 60×162 不重排），
+                 只显示图标、文字隐藏，高亮缩成胶囊内的小圆角块；
+   触摸/拖动：胶囊带弹簧放大回 60×162，文字由下往上依次弹出，高亮放大成 70 透明玻璃镜头球；
+   松手：胶囊/高亮弹性回缩，文字淡出，镜头球磁吸回选中键。
+   全部走 transform / opacity / --thumb-exp，不触发布局重排，刷新键 fixed 不受影响。
+   ========================================================================= */
+html.safe-rail .bottom-nav {
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+html.safe-rail .bottom-nav::before {
+  inset: -1px;
+  border: 1px solid rgba(255, 255, 255, .32);
+  box-shadow: 0 10px 24px rgba(14, 32, 66, .11), 0 1px 4px rgba(14, 32, 66, .04);
+  transform: scale(.7667, .8889);
+  transform-origin: 50% 50%;
+  transition: transform .5s cubic-bezier(.22, 1, .36, 1), border-radius .42s ease, box-shadow .34s ease;
+  will-change: transform;
+}
+html.safe-rail .bottom-nav.dragging::before {
+  transform: scale(1);
+  box-shadow: 0 14px 30px rgba(14, 32, 66, .16), 0 2px 6px rgba(14, 32, 66, .06);
+  -webkit-backdrop-filter: blur(22px) saturate(195%) contrast(106%);
+  backdrop-filter: blur(22px) saturate(195%) contrast(106%);
+  transition: transform .44s cubic-bezier(.22, .82, .26, 1.08), border-radius .34s ease, box-shadow .28s ease;
+}
+html.safe-rail .bottom-nav::after {
+  content: ""; position: absolute; inset: 1px; border-radius: inherit; z-index: 0; pointer-events: none;
+  background: linear-gradient(180deg, rgba(255,255,255,.16) 0%, rgba(255,255,255,0) 46%, rgba(120,180,255,.10) 100%);
+  opacity: 0; transition: opacity .2s ease;
+}
+html.safe-rail .bottom-nav.dragging::after { opacity: 1; transition: opacity .16s ease; }
+
+/* 图标：静止时在细胶囊里视觉居中（下移 4px），触摸时回到原位并随选中/热键轻弹 */
+html.safe-rail .bottom-nav .nav-item:not(.nav-refresh) svg {
+  transition: transform .38s cubic-bezier(.18, 1.28, .3, 1), filter .22s ease, color .18s ease;
+}
+html.safe-rail .bottom-nav:not(.dragging) .nav-item:not(.nav-refresh) svg { transform: translateY(4px); }
+html.safe-rail .bottom-nav:not(.dragging) .nav-item.active:not(.nav-refresh) svg { transform: translateY(4px) scale(1.04); }
+html.safe-rail .bottom-nav:not(.dragging) .nav-item:not(.nav-refresh) .nav-badge { top: 3px; right: 3px; }
+
+/* 文字：静止隐藏；触摸后依次弹出（首页 → 列表 → 我的），松手快速淡出 */
+html.safe-rail .bottom-nav .nav-item:not(.nav-refresh) .nav-label-short {
+  display: inline-block;
+  opacity: 0;
+  transform: translateY(6px) scale(.82);
+  transform-origin: 50% 0%;
+  transition: opacity .15s ease, transform .22s cubic-bezier(.3, 1, .4, 1);
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+html.safe-rail .bottom-nav.dragging .nav-item:not(.nav-refresh) .nav-label-short {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition: opacity .22s ease, transform .36s cubic-bezier(.18, 1.1, .3, 1.02);
+}
+
+/* 选中高亮：静止 ≈37×37 小圆角块（在细胶囊内）；触摸/拖动 37 → 70 透明玻璃镜头球 */
+html.safe-rail .rail-thumb {
+  --thumb-exp: .78;
+  border-radius: 15px;
+  transition: --thumb-exp .5s cubic-bezier(.22, 1.12, .36, 1), border-radius .42s cubic-bezier(.22, 1, .36, 1), box-shadow .32s ease;
+  will-change: transform;
+}
+html.safe-rail .bottom-nav.dragging .rail-thumb {
+  --thumb-exp: 1.46;
+  border-radius: 50%;
+  border-color: rgba(255, 255, 255, .58);
+  -webkit-backdrop-filter: blur(12px) saturate(195%) brightness(1.05) contrast(106%);
+  backdrop-filter: blur(12px) saturate(195%) brightness(1.05) contrast(106%);
+  box-shadow: 0 8px 20px rgba(14, 32, 66, .16),
+              0 0 calc(8px + var(--thumb-glow, 0) * 26px) rgba(120, 180, 255, .44);
+  transition: --thumb-exp .44s cubic-bezier(.22, .86, .28, 1.12), border-radius .3s ease, box-shadow .26s ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  html.safe-rail .bottom-nav::before,
+  html.safe-rail .bottom-nav::after,
+  html.safe-rail .bottom-nav .nav-item:not(.nav-refresh) svg,
+  html.safe-rail .bottom-nav .nav-item:not(.nav-refresh) .nav-label-short {
+    transition: none !important; animation: none !important;
+  }
+}
+
+/* =========================================================================
+   D2 · 细短静止 + 触摸展开（补充）：
+   - 去蓝：胶囊/高亮/刷新/光晕全部改中性（白/灰/黑），删掉蓝调渐变与蓝光；
+   - 胶囊只保留 10% 白色（rgba(255,255,255,.10)）+ 中性背景模糊；
+   - 边缘改为“玻璃有厚度”才出现的极细外沿：0.5px 中性外圈 + 1px 白色内沿 + 底部内阴影；
+   - 静止：44×148 更细长；选中=白色圆角高亮块 + 黑色加粗放大图标，未选=中性灰；
+   - 触摸：60×162；高亮=中性玻璃圆球（灰透无蓝光），标签/图标中性墨色。
+   ========================================================================= */
+html.safe-rail {
+  --capsule-ink: #17181b;
+  --capsule-ink-strong: #070708;
+  --capsule-ink-soft: rgba(38, 40, 44, .68);
+}
+html.safe-rail .bottom-nav::before {
+  inset: -1px;
+  border: 1px solid rgba(255, 255, 255, .62);
+  background: rgba(255, 255, 255, .10) !important;
+  -webkit-backdrop-filter: blur(20px) saturate(80%);
+  backdrop-filter: blur(20px) saturate(80%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .72),
+    inset 0 -1px 1px rgba(0, 0, 0, .07),
+    inset 1px 0 0 rgba(255, 255, 255, .28),
+    inset -1px 0 0 rgba(255, 255, 255, .22),
+    0 0 0 .6px rgba(96, 100, 108, .34),
+    0 2px 5px rgba(0, 0, 0, .08),
+    0 10px 24px rgba(0, 0, 0, .08);
+  transform: scale(.7667, .9136);
+  transform-origin: 50% 50%;
+  transition: transform .5s cubic-bezier(.22, 1, .36, 1), border-radius .42s ease, box-shadow .34s ease, background-color .3s ease;
+  will-change: transform;
+}
+html.safe-rail .bottom-nav.dragging::before {
+  transform: scale(1);
+  border-color: rgba(255, 255, 255, .68);
+  background: rgba(255, 255, 255, .12) !important;
+  -webkit-backdrop-filter: blur(22px) saturate(80%);
+  backdrop-filter: blur(22px) saturate(80%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .78),
+    inset 0 -1px 1px rgba(0, 0, 0, .08),
+    inset 1px 0 0 rgba(255, 255, 255, .30),
+    inset -1px 0 0 rgba(255, 255, 255, .24),
+    0 0 0 .6px rgba(96, 100, 108, .36),
+    0 3px 8px rgba(0, 0, 0, .10),
+    0 14px 30px rgba(0, 0, 0, .10);
+  transition: transform .44s cubic-bezier(.22, .82, .26, 1.08), border-radius .34s ease, box-shadow .28s ease, background-color .24s ease;
+}
+html.safe-rail .bottom-nav::after {
+  background: linear-gradient(180deg, rgba(255, 255, 255, .14) 0%, rgba(255, 255, 255, 0) 46%, rgba(0, 0, 0, .03) 100%);
+}
+html.safe-rail .bottom-nav .nav-item:not(.nav-refresh) svg { width: 16px; height: 16px; stroke-width: 2.0; }
+html.safe-rail .bottom-nav .nav-item.active:not(.nav-refresh) svg,
+html.safe-rail .bottom-nav .nav-item.hot svg { stroke-width: 2.35; }
+html.safe-rail .bottom-nav:not(.dragging) .nav-item.active:not(.nav-refresh) svg { transform: translateY(4px) scale(1.14); }
+html.safe-rail .bottom-nav .nav-item.hot svg { filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .18)); }
+/* 静止高亮：贴合胶囊的椭圆形（42×44，圆角 50%，中性灰白磨砂）；触摸：中性透明玻璃圆球（灰色） */
+html.safe-rail .rail-thumb {
+  --thumb-ex: .875;   /* 48 × .875 = 42px 宽 */
+  --thumb-ey: .9167;  /* 48 × .9167 ≈ 44px 高 → 贴合 46 宽胶囊的椭圆高亮 */
+  border-radius: 50%;
+  background: radial-gradient(ellipse at 42% 28%, rgba(255, 255, 255, .62) 0%, rgba(255, 255, 255, .30) 44%, rgba(150, 153, 160, .22) 100%) !important;
+  border: 1px solid rgba(255, 255, 255, .58);
+  box-shadow: 0 2px 5px rgba(0, 0, 0, .08), inset 0 1px 0 rgba(255, 255, 255, .72), inset 0 -4px 8px rgba(90, 94, 102, .08);
+  -webkit-backdrop-filter: blur(8px) saturate(80%);
+  backdrop-filter: blur(8px) saturate(80%);
+  transition: --thumb-ex .5s cubic-bezier(.22, 1.12, .36, 1), --thumb-ey .5s cubic-bezier(.22, 1.12, .36, 1), border-radius .42s cubic-bezier(.22, 1, .36, 1), box-shadow .32s ease, background-color .3s ease;
+}
+html.safe-rail .bottom-nav.dragging .rail-thumb {
+  --thumb-ex: 1.46;
+  --thumb-ey: 1.46;
+  border-radius: 50%;
+  background: radial-gradient(circle at 36% 28%, rgba(255, 255, 255, .58) 0%, rgba(255, 255, 255, .28) 42%, rgba(255, 255, 255, .10) 68%, rgba(110, 114, 122, .16) 100%) !important;
+  border: 1px solid rgba(255, 255, 255, .72);
+  -webkit-backdrop-filter: blur(12px) saturate(85%) brightness(1.01);
+  backdrop-filter: blur(12px) saturate(85%) brightness(1.01);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, .14), 0 2px 6px rgba(0, 0, 0, .08),
+              inset 0 1px 0 rgba(255, 255, 255, .80), inset 0 -8px 12px rgba(90, 94, 102, .10);
+  transition: --thumb-ex .44s cubic-bezier(.22, .86, .28, 1.12), --thumb-ey .44s cubic-bezier(.22, .86, .28, 1.12), border-radius .3s ease, box-shadow .26s ease, background-color .24s ease;
+}
+/* 光晕/涟漪改中性白，不再发蓝 */
+html.safe-rail .rail-glow {
+  background: radial-gradient(circle, rgba(255, 255, 255, .42) 0%, rgba(255, 255, 255, .18) 38%, rgba(255, 255, 255, 0) 70%);
+}
+html.safe-rail .rail-ripple {
+  border-color: rgba(255, 255, 255, .65);
+  background: radial-gradient(circle, rgba(255, 255, 255, .30) 0%, rgba(255, 255, 255, .10) 46%, rgba(255, 255, 255, 0) 72%);
+}
+/* 刷新键：10% 白 + 中性细边/内高光 */
+html.safe-rail .bottom-nav .nav-refresh {
+  background: rgba(255, 255, 255, .10) !important;
+  border: 1px solid rgba(255, 255, 255, .55);
+  color: #17181b;
+  -webkit-backdrop-filter: blur(20px) saturate(80%);
+  backdrop-filter: blur(20px) saturate(80%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .72),
+    inset 0 -1px 1px rgba(0, 0, 0, .07),
+    0 0 0 .5px rgba(108, 112, 120, .26),
+    0 2px 5px rgba(0, 0, 0, .08),
+    0 10px 24px rgba(0, 0, 0, .08);
+}
+html.safe-rail .bottom-nav .nav-refresh:active { background: rgba(255, 255, 255, .16) !important; opacity: 1; }
+
+/* =========================================================================
+   刷新按钮移进胶囊最下面（默认示例的最后一 行）：
+   - 不再右上悬浮圆钮；刷新成为胶囊内第 4 个图标（首页 / 列表 / 我的 / 刷新），order:5 放最底；
+   - 与其它键一致的 16px 图标、中性灰、静止隐藏“刷新”文字、触摸时最后一个弹出；
+   - 默认 4 项时：布局盒 60×208，静止视觉仍按 .7667×.9136 → 46×190（4 键比例 4.19）；增加/减少按钮时高度随内容自适应
+   - 滑动选择仍只作用于前 3 个页面键，刷新保持独立点击动作（不参与磁吸/选中）。
+   ========================================================================= */
+html.safe-rail .bottom-nav .nav-refresh {
+  position: relative !important;
+  order: 5;
+  left: auto !important; right: auto !important; top: auto !important; bottom: auto !important;
+  transform: none !important;
+  flex: none;
+  width: 48px; height: 46px; min-height: 46px;
+  border-radius: 16px;
+  padding: 5px 0 4px; gap: 2px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  color: var(--capsule-ink-soft);
+  z-index: 2;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+html.safe-rail .bottom-nav .nav-refresh svg {
+  width: 16px; height: 16px;
+  stroke-width: 2.0;
+  color: var(--capsule-ink-soft);
+  transition: transform .34s cubic-bezier(.18, 1.28, .3, 1), color .18s ease;
+}
+html.safe-rail .bottom-nav:not(.dragging) .nav-refresh svg { transform: translateY(4px); }
+html.safe-rail .bottom-nav .nav-refresh:active svg { transform: translateY(4px) scale(.86) rotate(-28deg); color: var(--capsule-ink-strong); }
+html.safe-rail .bottom-nav.dragging .nav-refresh:active svg { transform: scale(.86) rotate(-28deg); color: var(--capsule-ink-strong); }
+/* 刷新文字与其它标签同一套显隐/错峰（最后一个出现） */
+html.safe-rail .bottom-nav .nav-refresh .nav-label-short {
+  display: inline-block;
+  opacity: 0;
+  transform: translateY(6px) scale(.82);
+  transform-origin: 50% 0%;
+  transition: opacity .15s ease, transform .22s cubic-bezier(.3, 1, .4, 1);
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+html.safe-rail .bottom-nav.dragging .nav-refresh .nav-label-short {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition: opacity .22s ease, transform .36s cubic-bezier(.18, 1.1, .3, 1.02);
+  transition-delay: .24s;
+}
+
+/* =========================================================================
+   与上方系统胶囊/状态栏居中对齐：
+   - 用旧尺寸 19/46（中心 424）对齐会偏右 6px；
+   - 从实机截图量：292px 宽裁剪（3x，对应页面 x 368.7–466），上方状态栏内容
+     x=82–213px → 页面 x≈396–440、中心 ≈418；系统胶囊约 60 宽、right≈18；
+   - 目标：胶囊中心 = 418；60 宽布局盒 → x=388–448 → right=18px；
+     视觉胶囊 46 宽 → x=395–441，正好在系统胶囊中心下方；
+   - 关系式：bottom-nav.right = pillRight + (pillWidth - 60)/2 = 18 + 0 = 18px。
+   ========================================================================= */
+html.safe-rail {
+  --rail-pill-right: 18px;
+  --rail-pill-w: 60px;
+}
+html.safe-rail .bottom-nav {
+  right: calc(var(--rail-pill-right) + (var(--rail-pill-w) - 60px) / 2);
+}
+
+/* 触摸胶囊时功能文字立即显示：取消错峰延迟，opacity 0s 立刻可见 */
+html.safe-rail .bottom-nav.dragging .nav-item:not(.nav-refresh) .nav-label-short,
+html.safe-rail .bottom-nav.dragging .nav-refresh .nav-label-short {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition: opacity 0s linear, transform .12s cubic-bezier(.2, .9, .3, 1);
+  transition-delay: 0s !important;
+}
+</style>
+</head>
+<body>
+<div class="demo-pill" aria-hidden="true"><span>👤</span><span>13:35</span><span style="font-size:9px">80%</span><span>▮▮</span></div>
+<div class="app">
+  <header class="app-header">
+    <div class="brand">
+      <div class="logo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h6.5A2.5 2.5 0 0114 6.5V20H7.5A2.5 2.5 0 015 17.5V4zm14 0h-5.5A2.5 2.5 0 0011 6.5V20h6.5a2.5 2.5 0 002.5-2.5V4z" fill="currentColor"/></svg></div>
+      <div><strong>Duo shell demo</strong><span>Safe area · right rail · swipe</span></div>
+    </div>
+    <div class="me"><i>D</i>Demo user</div>
+  </header>
+  <main class="page" id="page">
+    <section data-page="map">
+      <div class="hero">
+        <div class="kicker">IPHONE DUO · SAFE AREA SHELL</div>
+        <h1>A single-file Duo shell demo</h1>
+        <p>This template demonstrates an iPhone Duo web shell: clear the right-side system controls and use a right-bottom capsule with press-and-drag selection. The capsule has no fixed row count: add a page key to the nav and it gets a row. Refresh is a separate action key. Regular phones keep the bottom bar.</p>
+      </div>
+      <div class="card">
+        <h2>How do I know it is Duo mode?</h2>
+        <ul class="tips">
+          <li>Right safe area ≥60px (often 84px); or top safe area ≥70px (often 82px); or iPhone + DPR≥2.5 + screen/viewport dimensions (466×678 / 669×867).</li>
+          <li>When matched, <code>html.safe-rail</code> applies: <code>body</code> leaves room on the right and the bottom bar becomes a bottom-right vertical capsule whose row count follows the nav buttons.</li>
+          <li>A regular iPhone 390×844, a regular 360×640 phone and desktop will not match. On desktop, open “Me” and tap “Simulate Duo” to preview.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h2>Swipe selection</h2>
+        <p>Press and drag vertically on the bottom-right capsule: the indicator follows your finger and the key under it highlights and scales up; release to open that page. Tapping still works. Refresh is an independent action key inside the capsule and does not take part in swiping.</p>
+      </div>
+    </section>
+    <section data-page="mine" class="hidden">
+      <div class="hero"><div class="kicker">CONTENT LIST</div><h1>Content list</h1><p>The content area scrolls independently; the bottom bar / capsule stays fixed.</p></div>
+      <div class="card"><h2>Sample card 1</h2><p>Put your own content here. When it exceeds one screen, only .page scrolls; the right capsule stays fixed.</p></div>
+      <div class="card"><h2>Sample card 2</h2><p>Even at the bottom, the capsule remains at the bottom-right corner.</p></div>
+      <div class="card"><h2>Sample card 3</h2><p>More content…</p></div>
+    </section>
+    <section data-page="profile" class="hidden">
+      <div class="card">
+        <h2>Debug info (check on a real device)</h2>
+        <div class="kv" id="debugKv"></div>
+        <div class="demo-row">
+          <button type="button" class="btn ghost" id="demoToggleBtn">Simulate Duo (desktop preview)</button>
+          <button type="button" class="btn" id="refreshBtnInline">Refresh page</button>
+        </div>
+        <p style="margin-top:10px">“Simulate Duo” temporarily adds an 84px right safe area and shows a mock status capsule; tap again to return to the normal bottom bar. On a real device you do not need this: the system safe area triggers it automatically.</p>
+      </div>
+      <div class="card">
+        <h2>Capsule item count: add or remove</h2>
+        <p>The capsule row count follows the number of buttons in the nav. The buttons below add or remove a sample page key (together with its page section); no CSS change is needed.</p>
+        <div class="demo-row">
+          <button type="button" class="btn ghost" id="addFeatureBtn">+ Add a feature key</button>
+          <button type="button" class="btn ghost" id="removeFeatureBtn">− Remove a feature key</button>
+        </div>
+        <p id="featureCountText" style="margin-top:8px"></p>
+      </div>
+      <div class="card">
+        <h2>What to copy into your own project</h2>
+        <ul class="tips">
+          <li>① the first-paint detection script in this page’s <code>&lt;head&gt;</code>; ② the <code>html.safe-rail</code> CSS; ③ the bottom-nav HTML structure and swipe JS.</li>
+          <li>See <code>README.en.md</code> and <code>docs/technical-notes.en.md</code> in the repo root for steps, parameters and pitfalls.</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+  <nav class="bottom-nav" aria-label="Bottom navigation">
+    <button id="refreshPageBtn" class="nav-item nav-refresh" data-noswipe="true" type="button" title="Refresh page">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 10-2.3 5.7M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span class="nav-label-full">Refresh page</span><span class="nav-label-short">Refresh</span>
+    </button>
+    <button id="navMap" class="nav-item active" data-page="map" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4l6 2 6-2v14l-6 2-6-2-6 2V6l6-2zm0 0v14m6-12v14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>
+      <span class="nav-label-full">Home content</span><span class="nav-label-short">Home</span>
+    </button>
+    <button id="navMine" class="nav-item" data-page="mine" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3v3m10-3v3M4 8h16v11a2 2 0 01-2 2H6a2 2 0 01-2-2V8zm4 5h8m-8 4h5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span class="nav-label-full">Content list</span><span class="nav-label-short">List</span>
+    </button>
+    <button id="navProfile" class="nav-item" data-page="profile" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 12a4 4 0 100-8 4 4 0 000 8zm-7 8c0-3.3 3.1-6 7-6s7 2.7 7 6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+      <span class="nav-label-full">Settings</span><span class="nav-label-short">Me</span>
+    </button>
+  </nav>
+</div>
+<script>
+(function () {
+  var root = document.documentElement;
+  var $ = function (s) { return document.querySelector(s); };
+  var $$ = function (s) { return Array.prototype.slice.call(document.querySelectorAll(s)); };
+
+  /* ===== 4) 页面切换 ===== */
+  // 说明：showPage 里会调用 syncRailThumb()（函数声明已提升）；initRailDock 在下面 §5 末尾调用
+  function showPage(name) {
+    $$('#page > section').forEach(function (s) { s.classList.toggle('hidden', s.getAttribute('data-page') !== name); });
+    $$('.bottom-nav .nav-item[data-page]').forEach(function (btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-page') === name);
+    });
+    $('#page').scrollTop = 0;
+    syncRailThumb();
+  }
+  $$('.bottom-nav .nav-item[data-page]').forEach(function (btn) {
+    btn.addEventListener('click', function () { showPage(btn.getAttribute('data-page')); });
+  });
+  function refresh() {
+    try { var u = new URL(location.href); u.searchParams.set('_r', String(Date.now())); location.replace(u.toString()); }
+    catch (e) { location.reload(); }
+  }
+  $('#refreshPageBtn').addEventListener('click', refresh);
+  $('#refreshBtnInline').addEventListener('click', refresh);
+
+  /* ===== 5) 底部功能栏滑动选择（Duo 竖向胶囊 + 普通手机横向多键共用）：
+     弹簧跟手 + 速度果冻形变 + 磁吸回弹 + 边界橡皮筋 + 光晕/涟漪；刷新键不参与滑动选择 ===== */
+  /* ---- 底部功能栏滑动选择（Duo 竖向胶囊 + 普通手机横向多键共用）：
+     弹簧跟手 + 速度果冻形变 + 磁吸回弹 + 边界橡皮筋 + 手指光晕 + 按压涟漪；
+     刷新键是独立动作，不参与滑动选择；松手停在哪个键就进入哪个键。 ---- */
+  let railDrag = null;
+  let railAnim = null;
+  let railSuppressClickUntil = 0;
+  const railReducedMotion = () => {
+    try { return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (e) { return false; }
+  };
+  function railItems() {
+    const dock = document.querySelector('.bottom-nav');
+    // 带 data-noswipe 的动作键（如刷新）不参与滑动选择；其余页面键全部参与
+    return dock ? Array.from(dock.querySelectorAll('.nav-item:not([data-noswipe])')) : [];
+  }
+  function railThumbEl() {
+    const dock = document.querySelector('.bottom-nav');
+    if (!dock) return null;
+    let th = dock.querySelector('.rail-thumb');
+    if (!th) {
+      th = document.createElement('span');
+      th.className = 'rail-thumb';
+      th.setAttribute('aria-hidden', 'true');
+      dock.insertBefore(th, dock.firstChild);
+    }
+    return th;
+  }
+  function railFxEl(cls) {
+    const dock = document.querySelector('.bottom-nav');
+    if (!dock) return null;
+    let el = dock.querySelector('.' + cls);
+    if (!el) {
+      el = document.createElement('span');
+      el.className = cls;
+      el.setAttribute('aria-hidden', 'true');
+      dock.insertBefore(el, dock.firstChild);
+    }
+    return el;
+  }
+  function railRound(n) { return Math.round(n * 100) / 100; }
+  // 只写 transform/opacity 相关 CSS 变量，避免触发布局重排
+  function railApply(x, y, w, h, sx, sy, glow) {
+    const th = railThumbEl();
+    if (!th) return;
+    th.style.setProperty('--thumb-x', railRound(x) + 'px');
+    th.style.setProperty('--thumb-y', railRound(y) + 'px');
+    th.style.setProperty('--thumb-w', railRound(w) + 'px');
+    th.style.setProperty('--thumb-h', railRound(h) + 'px');
+    th.style.setProperty('--thumb-sx', String(Math.round((sx || 1) * 1000) / 1000));
+    th.style.setProperty('--thumb-sy', String(Math.round((sy || 1) * 1000) / 1000));
+    th.style.setProperty('--thumb-glow', String(Math.round((glow || 0) * 100) / 100));
+  }
+  function railCancelAnim() {
+    if (railAnim) {
+      try { if (railAnim.raf) cancelAnimationFrame(railAnim.raf); } catch (e) {}
+      railAnim = null;
+    }
+  }
+  function railActiveItem(dock) {
+    return dock.querySelector('.nav-item.active') || dock.querySelector('.nav-item:not([data-noswipe])');
+  }
+  // 量一次几何：同时兼容 Duo 竖排（flex-direction:column，沿 Y 轴滑动）与普通手机横排（沿 X 轴滑动）
+  // 坐标都换算到底栏 padding box（absolute 子元素的定位原点），因此带 1px border 也不会差 1px。
+  function railMetrics(dock) {
+    const items = railItems();
+    if (!dock || !items.length) return null;
+    const dr = dock.getBoundingClientRect();
+    const vertical = getComputedStyle(dock).flexDirection === 'column';
+    const boxes = items.map((it) => {
+      const r = it.getBoundingClientRect();
+      return {
+        x: r.left - dr.left - dock.clientLeft,
+        y: r.top - dr.top - dock.clientTop,
+        w: r.width, h: r.height,
+        cx: r.left + r.width / 2, cy: r.top + r.height / 2,
+      };
+    });
+    let thumbW, thumbH, targets, cross, centers;
+    if (vertical) {
+      // Duo 竖排：选中指示是一颗略宽于胶囊的液态玻璃“镜头球”，包住图标和文字
+      thumbW = 48; thumbH = 48;   // 静止小圆角高亮；拖动时 --thumb-exp 1.46 放大成 ~74 镜头球
+      const fixedX = boxes[0].x + (boxes[0].w - thumbW) / 2;
+      targets = boxes.map((b) => b.y + (b.h - thumbH) / 2);
+      cross = boxes.map(() => fixedX);
+      centers = boxes.map((b) => b.cy);
+    } else {
+      thumbW = Math.max(44, boxes[0].w - 10);
+      thumbH = Math.max(40, boxes[0].h - 8);
+      targets = boxes.map((b) => b.x + (b.w - thumbW) / 2);
+      cross = boxes.map((b) => b.y + (b.h - thumbH) / 2);
+      centers = boxes.map((b) => b.cx);
+    }
+    return {
+      dock: dock, dr: dr, vertical: vertical, items: items, boxes: boxes,
+      thumbW: thumbW, thumbH: thumbH, targets: targets, cross: cross, centers: centers,
+      min: targets[0], max: targets[targets.length - 1],
+    };
+  }
+  function syncRailThumb() {
+    const dock = document.querySelector('.bottom-nav');
+    if (!dock) return;
+    if (railDrag || (railAnim && railAnim.mode === 'spring')) return;   // 拖动/回弹中不打断
+    const m = railMetrics(dock);
+    if (!m) return;
+    railCancelAnim();
+    const active = railActiveItem(dock);
+    let idx = m.items.indexOf(active);
+    if (idx < 0) idx = 0;
+    railApply(m.vertical ? m.cross[idx] : m.targets[idx], m.vertical ? m.targets[idx] : m.cross[idx], m.thumbW, m.thumbH, 1, 1, 0);
+  }
+  function railIndexAt(axisPos, centers) {
+    if (!centers || !centers.length) return -1;
+    let best = 0, bestD = Infinity;
+    centers.forEach((c, i) => {
+      const d = Math.abs(axisPos - c);
+      if (d < bestD) { bestD = d; best = i; }
+    });
+    return best;
+  }
+  function setRailHot(items, idx) {
+    items.forEach((it, i) => it.classList.toggle('hot', i === idx));
+  }
+  function railVibrate(p) { try { if (navigator.vibrate) navigator.vibrate(p); } catch (e) {} }
+  // UIKit 橡皮筋：拉出 x 显示 b = (1 - 1/(x*0.55/d + 1))*d（c=0.55；越拉越紧、永不越界）
+  function railRubber(pos, minPos, maxPos, d) {
+    if (pos < minPos) { const x = minPos - pos; return minPos - (1 - 1 / (x * 0.55 / d + 1)) * d; }
+    if (pos > maxPos) { const x = pos - maxPos; return maxPos + (1 - 1 / (x * 0.55 / d + 1)) * d; }
+    return pos;
+  }
+  function railRipple(dock, clientX, clientY) {
+    if (railReducedMotion()) return;
+    try {
+      const r = dock.getBoundingClientRect();
+      const sp = document.createElement('span');
+      sp.className = 'rail-ripple';
+      sp.style.left = (clientX - r.left - dock.clientLeft) + 'px';
+      sp.style.top = (clientY - r.top - dock.clientTop) + 'px';
+      dock.appendChild(sp);
+      setTimeout(() => { try { sp.remove(); } catch (e) {} }, 640);
+    } catch (e) {}
+  }
+  function railGlowAt(dock, clientX, clientY) {
+    try {
+      const g = railFxEl('rail-glow');
+      if (!g) return;
+      const r = dock.getBoundingClientRect();
+      g.style.setProperty('--glow-x', (clientX - r.left - dock.clientLeft) + 'px');
+      g.style.setProperty('--glow-y', (clientY - r.top - dock.clientTop) + 'px');
+    } catch (e) {}
+  }
+  // rAF 动效循环：
+  //   拖动：指数平滑跟手（~42/s），由速度驱动果冻形变（沿滑动轴拉长、垂直轴等体积收窄），光晕随速度增强；
+  //   释放：弹簧（质量 1、刚度 360、阻尼 26 → ζ≈0.69，轻微过冲后磁吸到目标键）。
+  function railStartAnim(dock, m, cur, target, cross, mode, vel, idx) {
+    railCancelAnim();
+    railAnim = { dock: dock, m: m, pos: cur, target: target, cross: cross, index: idx || 0, vel: vel || 0, mode: mode, lastTs: 0, glow: mode === 'drag' ? 0.55 : 0, raf: 0 };
+    if (railReducedMotion()) {
+      railApply(m.vertical ? cross : target, m.vertical ? target : cross, m.thumbW, m.thumbH, 1, 1, 0);
+      railAnim = null;
+      return;
+    }
+    railAnim.raf = requestAnimationFrame(railTick);
+  }
+  function railTick(ts) {
+    const a = railAnim;
+    if (!a) return;
+    const m = a.m, dock = a.dock;
+    if (!a.lastTs) a.lastTs = ts;
+    const dt = Math.min(0.033, Math.max(0.004, (ts - a.lastTs) / 1000));
+    a.lastTs = ts;
+    let sx = 1, sy = 1, glow = 0;
+    if (a.mode === 'drag') {
+      const follow = 1 - Math.exp(-dt * 42);
+      const prev = a.pos;
+      a.pos += (a.target - a.pos) * follow;
+      a.vel = (a.pos - prev) / dt;
+      a.glow += (0.7 - a.glow) * Math.min(1, dt * 14);
+      const base = 1.05;
+      const speed = Math.min(1, Math.abs(a.vel) / 900);
+      const stretch = 1 + 0.15 * speed;
+      if (m.vertical) { sy = base * stretch; sx = base / stretch; }
+      else { sx = base * stretch; sy = base / stretch; }
+      glow = a.glow * (0.35 + 0.65 * speed);
+    } else {
+      const K = 360, C = 26;
+      const accel = -K * (a.pos - a.target) - C * a.vel;
+      a.vel += accel * dt;
+      a.pos += a.vel * dt;
+      a.glow += (0 - a.glow) * Math.min(1, dt * 9);
+      const speed = Math.min(1, Math.abs(a.vel) / 900);
+      const stretch = 1 + 0.15 * speed;
+      if (m.vertical) { sy = stretch; sx = 1 / stretch; }
+      else { sx = stretch; sy = 1 / stretch; }
+      glow = Math.max(0, a.glow) * speed;
+      if (Math.abs(a.pos - a.target) < 0.12 && Math.abs(a.vel) < 2.5) {
+        // 回弹期间页面若被别的按钮切走，改吸到当前 active 键
+        const active = railActiveItem(dock);
+        const idx = m.items.indexOf(active);
+        if (idx >= 0 && Math.abs(m.targets[idx] - a.target) > 1) {
+          a.target = m.targets[idx];
+          a.cross = m.cross[idx];
+          a.index = idx;
+          a.pos = a.target;
+          a.vel = 0;
+          a.lastTs = 0;
+          a.glow = 0;
+          a.raf = requestAnimationFrame(railTick);
+          return;
+        }
+        railApply(m.vertical ? a.cross : a.target, m.vertical ? a.target : a.cross, m.thumbW, m.thumbH, 1, 1, 0);
+        railAnim = null;
+        return;
+      }
+    }
+    railApply(m.vertical ? a.cross : a.pos, m.vertical ? a.pos : a.cross, m.thumbW, m.thumbH, sx, sy, glow);
+    a.raf = requestAnimationFrame(railTick);
+  }
+  function initRailDock() {
+    const dock = document.querySelector('.bottom-nav');
+    if (!dock || dock.dataset.railReady === '1') return;
+    dock.dataset.railReady = '1';
+    dock.classList.add('has-thumb');
+    railThumbEl();
+    railFxEl('rail-glow');
+    dock.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest('.nav-item[data-noswipe]')) return;
+      const m = railMetrics(dock);
+      if (!m || !m.items.length) return;
+      const axisPos = m.vertical ? e.clientY : e.clientX;
+      const idx = railIndexAt(axisPos, m.centers);
+      if (idx < 0) return;
+      const raw = m.vertical
+        ? (e.clientY - m.dr.top - dock.clientTop - m.thumbH / 2)
+        : (e.clientX - m.dr.left - dock.clientLeft - m.thumbW / 2);
+      const active = railActiveItem(dock);
+      let activeIdx = m.items.indexOf(active);
+      if (activeIdx < 0) activeIdx = 0;
+      const cur = railAnim ? railAnim.pos : m.targets[activeIdx];
+      const curCross = railAnim ? railAnim.cross : m.cross[activeIdx];
+      railDrag = { pointerId: e.pointerId, m: m, index: idx, startAxis: axisPos, moved: false };
+      try { dock.setPointerCapture(e.pointerId); } catch (err) {}
+      e.preventDefault();
+      dock.classList.add('dragging');
+      railGlowAt(dock, e.clientX, e.clientY);
+      railRipple(dock, e.clientX, e.clientY);
+      const basePos = m.vertical ? m.thumbH : m.thumbW;
+      railStartAnim(dock, m, cur, railRubber(raw, m.min, m.max, basePos), m.cross[idx], 'drag', 0, idx);
+      if (railAnim) railAnim.cross = m.vertical ? curCross : m.cross[idx];
+      if (railAnim) railAnim.index = idx;
+      setRailHot(m.items, idx);
+      railVibrate(8);
+    });
+    dock.addEventListener('pointermove', (e) => {
+      if (!railDrag || e.pointerId !== railDrag.pointerId) return;
+      e.preventDefault();
+      const d = railDrag, m = d.m;
+      const axisPos = m.vertical ? e.clientY : e.clientX;
+      const idx = railIndexAt(axisPos, m.centers);
+      if (idx >= 0 && idx !== d.index) { d.index = idx; railVibrate(4); }
+      railGlowAt(dock, e.clientX, e.clientY);
+      const raw = m.vertical
+        ? (e.clientY - m.dr.top - dock.clientTop - m.thumbH / 2)
+        : (e.clientX - m.dr.left - dock.clientLeft - m.thumbW / 2);
+      const basePos = m.vertical ? m.thumbH : m.thumbW;
+      const pos = railRubber(raw, m.min, m.max, basePos);
+      if (railReducedMotion()) {
+        const clamped = Math.max(m.min, Math.min(m.max, raw));
+        railApply(m.vertical ? m.cross[idx] : clamped, m.vertical ? clamped : m.cross[idx], m.thumbW, m.thumbH, 1, 1, 0);
+      } else if (railAnim) {
+        railAnim.target = pos;
+        railAnim.mode = 'drag';
+        railAnim.cross = m.cross[idx];
+        railAnim.index = idx;
+      }
+      setRailHot(m.items, idx);
+      d.moved = d.moved || Math.abs(axisPos - d.startAxis) > 5;
+    });
+    const finish = (e, cancelled) => {
+      if (!railDrag || e.pointerId !== railDrag.pointerId) return;
+      const d = railDrag;
+      railDrag = null;
+      try { dock.releasePointerCapture(e.pointerId); } catch (err) {}
+      dock.classList.remove('dragging');
+      const m = d.m;
+      // 以松手坐标为准：鼠标/触摸的 pointerup 位置可能比最后一个 pointermove 更靠下/上/左/右
+      try {
+        const axisPos = m.vertical ? e.clientY : e.clientX;
+        const idx = railIndexAt(axisPos, m.centers);
+        if (idx >= 0) d.index = idx;
+      } catch (err) {}
+      const target = m.items[d.index] || null;
+      setRailHot(m.items, -1);
+      if (target) {
+        const targetPos = m.targets[d.index];
+        const cross = m.cross[d.index];
+        if (railReducedMotion()) {
+          railApply(m.vertical ? cross : targetPos, m.vertical ? targetPos : cross, m.thumbW, m.thumbH, 1, 1, 0);
+        } else if (railAnim) {
+          // 松手后继续以弹簧/当前速度吸到目标键：不停表、不硬切，保证跟手到回弹无接缝
+          railAnim.mode = 'spring';
+          railAnim.target = targetPos;
+          railAnim.cross = cross;
+          railAnim.index = d.index;
+          railAnim.lastTs = 0;
+        } else {
+          railApply(m.vertical ? cross : targetPos, m.vertical ? targetPos : cross, m.thumbW, m.thumbH, 1, 1, 0);
+        }
+        if (!cancelled) {
+          railSuppressClickUntil = Date.now() + 450;
+          target.classList.remove('tap');
+          void target.offsetWidth;
+          target.classList.add('tap');
+          setTimeout(() => target.classList.remove('tap'), 430);
+          railVibrate([5, 15, 6]);
+          target.click();
+        }
+      } else {
+        syncRailThumb();
+      }
+    };
+    dock.addEventListener('pointerup', (e) => finish(e, false));
+    dock.addEventListener('pointercancel', (e) => finish(e, true));
+    // 阻止 pointerdown 之后浏览器补发的原生 click 造成“滑动到别的键却按旧键”的双重触发
+    dock.addEventListener('click', (e) => {
+      if (e.isTrusted && Date.now() < railSuppressClickUntil) { e.stopPropagation(); e.preventDefault(); }
+    }, true);
+    syncRailThumb();
+  }
+  /* ===== 5b) 任意数量功能键：动态添加/移除示例页面 =====
+     胶囊的行数完全由 DOM 中的 .nav-item 数量决定；新增一个带 data-page 的按钮
+     和一个对应的 section[data-page]，胶囊高度、滑动命中与选中态都会自动适配。 */
+  let extraPageSeq = 0;
+  const EXTRA_PAGE_NAMES = [
+    ['Saved', 'Saved items', 'Saved'],
+    ['History', 'History log', 'History'],
+    ['Inbox', 'Messages', 'Message center'],
+    ['More', 'Settings', 'More settings'],
+    ['Help', 'Help page', 'Help'],
+    ['About', 'About page', 'About this demo']
+  ];
+  function updateFeatureCount() {
+    const all = $$('.bottom-nav .nav-item');
+    const pages = $$('.bottom-nav .nav-item[data-page]');
+    const el = $('#featureCountText');
+    if (el) el.textContent = 'Now: ' + pages.length + ' page key(s) + ' + (all.length - pages.length) + ' action key(s) = ' + all.length + ' capsule row(s).';
+  }
+  function addFeaturePage() {
+    const item = EXTRA_PAGE_NAMES[extraPageSeq % EXTRA_PAGE_NAMES.length];
+    extraPageSeq += 1;
+    const page = 'extra' + extraPageSeq;
+    const dock = $('.bottom-nav');
+    const btn = document.createElement('button');
+    btn.id = 'navExtra' + extraPageSeq;
+    btn.type = 'button';
+    btn.className = 'nav-item';
+    btn.setAttribute('data-page', page);
+    btn.setAttribute('data-extra', 'true');
+    btn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.8 1-6.1L3.2 9.4l6.1-.9L12 3z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg><span class="nav-label-full"></span><span class="nav-label-short"></span>';
+    btn.querySelector('.nav-label-full').textContent = item[1];
+    btn.querySelector('.nav-label-short').textContent = item[0];
+    btn.addEventListener('click', function () { showPage(page); });
+    dock.appendChild(btn);
+    const sec = document.createElement('section');
+    sec.setAttribute('data-page', page);
+    sec.className = 'hidden';
+    sec.innerHTML = '<div class="hero"><div class="kicker">DYNAMIC PAGE</div><h1></h1><p>This page was generated by “Add a feature key”; the capsule grew by one row at the same time.</p></div><div class="card"><h2>Extend as needed</h2><p>However many page keys the nav has, the Duo capsule has that many rows. Remove this sample page and both the button and the capsule row disappear.</p></div>';
+    sec.querySelector('h1').textContent = item[2];
+    $('#page').appendChild(sec);
+    showPage(page);
+    updateFeatureCount();
+  }
+  function removeFeaturePage() {
+    const extras = $$('.bottom-nav .nav-item[data-extra]');
+    if (!extras.length) return;
+    const last = extras[extras.length - 1];
+    const page = last.getAttribute('data-page');
+    const wasActive = last.classList.contains('active');
+    last.remove();
+    const sec = document.querySelector('#page > section[data-page="' + page + '"]');
+    if (sec) sec.remove();
+    if (wasActive) showPage('map'); else syncRailThumb();
+    updateFeatureCount();
+  }
+  $('#addFeatureBtn').addEventListener('click', addFeaturePage);
+  $('#removeFeatureBtn').addEventListener('click', removeFeaturePage);
+  updateFeatureCount();
+  initRailDock();
+  window.addEventListener('resize', function () { setTimeout(function () { syncRailThumb(); renderDebug(); }, 60); });
+  window.addEventListener('orientationchange', function () { setTimeout(function () { syncRailThumb(); renderDebug(); }, 200); });
+
+  /* ===== 6) 桌面预览 & 调试信息（复制到正式项目时可整段删除） ===== */
+  function readAreas() {
+    var out = { top: 0, right: 0, bottom: 0, left: 0 };
+    try {
+      var p = document.createElement('div');
+      p.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);';
+      document.body.appendChild(p);
+      var cs = getComputedStyle(p);
+      out.top = parseFloat(cs.paddingTop) || 0; out.right = parseFloat(cs.paddingRight) || 0;
+      out.bottom = parseFloat(cs.paddingBottom) || 0; out.left = parseFloat(cs.paddingLeft) || 0;
+      p.remove();
+    } catch (e) {}
+    return out;
+  }
+  function renderDebug() {
+    var box = $('#debugKv'); if (!box) return;
+    var a = readAreas();
+    var rows = [
+      ['safe-area top / right / bottom / left', a.top + ' / ' + a.right + ' / ' + a.bottom + ' / ' + a.left + ' px'],
+      ['innerWidth × innerHeight', window.innerWidth + ' × ' + window.innerHeight],
+      ['screen', screen.width + ' × ' + screen.height + ' · DPR ' + (window.devicePixelRatio || 1)],
+      ['Mode', root.classList.contains('safe-rail') ? 'Duo rail (bottom-right capsule)' : 'Normal bottom bar (' + $$('.bottom-nav .nav-item').length + ' keys)'],
+      ['userAgent', navigator.userAgent],
+    ];
+    box.innerHTML = rows.map(function (r) { return '<b>' + r[0] + '</b><span>' + r[1] + '</span>'; }).join('');
+  }
+  var demoToggle = $('#demoToggleBtn');
+  demoToggle.addEventListener('click', function () {
+    var on = !root.classList.contains('demo-duo');
+    if (on) {
+      root.classList.add('demo-duo');
+      root.style.setProperty('--safe-top', '0px');
+      root.style.setProperty('--safe-right', '84px');
+      demoToggle.textContent = 'Exit simulation (normal phone)';
+    } else {
+      root.classList.remove('demo-duo');
+      root.style.removeProperty('--safe-top');
+      root.style.removeProperty('--safe-right');
+      demoToggle.textContent = 'Simulate Duo (desktop preview)';
+    }
+    if (window.__duoRailDetect) window.__duoRailDetect();
+    setTimeout(function () { syncRailThumb(); renderDebug(); }, 80);
+  });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) { if (window.__duoRailDetect) window.__duoRailDetect(); syncRailThumb(); renderDebug(); } });
+  window.addEventListener('pageshow', function () { setTimeout(function () { syncRailThumb(); renderDebug(); }, 100); });
+  renderDebug();
+})();
+</script>
+</body>
+</html>
